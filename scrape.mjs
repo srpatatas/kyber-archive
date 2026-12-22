@@ -87,8 +87,14 @@ if (await acceptCookies.isVisible().catch(() => false)) {
   await page.waitForTimeout(1000);
 }
 
+// melee.gg briefly shows a "Loading <url>" interstitial title; wait for the real one
+await page.waitForFunction(() => document.title && !/^Loading\b/i.test(document.title), null, { timeout: 30000 }).catch(() => {});
 const title = await page.title();
 const name = title.replace(" | Melee", "").trim();
+if (!name || /^Loading\b|forbidden|just a moment|^error/i.test(name)) {
+  console.error(`Could not read tournament name (got "${title}") — aborting`);
+  process.exit(1);
+}
 const orgName = await page.locator(".tournament-organizer-name, a[href*='/Hub/Organization/']").first().textContent().catch(() => null);
 console.log(`Tournament: ${name}`);
 console.log(`Organization: ${orgName?.trim() || "Unknown"}`);
