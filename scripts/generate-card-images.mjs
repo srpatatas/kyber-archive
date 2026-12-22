@@ -1,6 +1,6 @@
 import fs from "fs";
 
-const API_URL = "https://admin.starwarsunlimited.com/api/card-list";
+const API_URL = "https://back.starwarsunlimited.com/api/card-database/cards";
 const OUTPUT_PATH = "src/lib/card-images.ts";
 
 const headers = {
@@ -9,60 +9,59 @@ const headers = {
   Referer: "https://starwarsunlimited.com/",
 };
 
-async function fetchCards(type) {
-  const allCards = [];
-  let page = 1;
-
-  while (true) {
-    const params = new URLSearchParams({
-      locale: "en",
-      "pagination[page]": String(page),
-      "pagination[pageSize]": "100",
-      populate: "*",
-      "filters[type][name][$eq]": type,
-      "filters[variantOf][id][$null]": "true",
-    });
-
+// The endpoint returns default printings grouped as { leaders, bases, other }, each paginated
+async function fetchCards(group) {
+  const all = [];
+  for (let page = 1; ; page++) {
+    const params = new URLSearchParams({ locale: "en", page: String(page), limit: "100" });
     const res = await fetch(`${API_URL}?${params}`, { headers });
     if (!res.ok) throw new Error(`API error: ${res.status}`);
-    const data = await res.json();
-
-    allCards.push(...data.data);
-    const { pageCount } = data.meta.pagination;
-    console.log(`Fetched page ${page}/${pageCount} (${data.data.length} cards)`);
-
-    if (page >= pageCount) break;
-    page++;
+    const data = (await res.json())[group];
+    all.push(...data.docs);
+    console.log(`Fetched ${group} page ${page}/${data.totalPages} (${data.docs.length} cards)`);
+    if (!data.hasNextPage) break;
   }
-
-  return allCards;
+  return all;
 }
 
-function extractImageUrl(card) {
-  const art = card.attributes?.artFront?.data?.attributes;
-  if (!art) return null;
-  return art.formats?.card?.url || art.url || null;
+function extractImageUrl(printing) {
+  return printing.cardImage?.url ?? null;
 }
 
-function extractThumbnailUrl(card) {
-  const art = card.attributes?.artThumbnail?.data?.attributes;
-  if (!art) return null;
-  return art.formats?.thumbnail?.url || art.url || null;
+// The new API has no cropped-art thumbnails; use the 200px card image instead
+function extractThumbnailUrl(printing) {
+  const img = printing.cardImage;
+  return img?.sizes?.w200?.url ?? img?.thumbnailURL ?? img?.url ?? null;
 }
 
-function extractSetCode(card) {
-  return card.attributes?.expansion?.data?.attributes?.code ?? null;
+function extractSetCode(printing) {
+  return printing.set?.code ?? null;
 }
 
-function extractAspects(card) {
-  const data = card.attributes?.aspects?.data;
-  if (!Array.isArray(data)) return [];
-  return data.map(a => a.attributes?.name).filter(Boolean);
+function extractAspects(printing) {
+  const aspects = printing.card?.aspects;
+  if (!Array.isArray(aspects)) return [];
+  return aspects.map(a => a?.name).filter(Boolean);
 }
+
+// Some leader fronts were uploaded rotated (portrait instead of landscape), e.g. Rey, In Balance
+function isRotatedLeader(printing) {
+  const img = printing.cardImage;
+  return printing.orientation === "horizontal" && img?.width && img?.height && img.width < img.height;
+}
+
+// Don't store cards from sets that haven't released yet (preview/spoiler season)
+function isUnreleased(printing) {
+  const date = printing.set?.releaseDate;
+  return !date || new Date(date) > new Date();
+}
+
+// Placeholder thumbnails the old API served before art was available
+const isBlank = (url) => typeof url === "string" && url.includes("Thumbnail_Blank");
 
 function buildLeaderKey(card) {
-  const title = card.attributes?.title;
-  const subtitle = card.attributes?.subtitle;
+  const title = card.card?.title;
+  const subtitle = card.card?.subtitle;
   if (!title) return null;
   return subtitle ? `${title}, ${subtitle}` : title;
 }
@@ -86,18 +85,23 @@ function readExistingMaps() {
 
 async function main() {
   console.log("Fetching leader cards from SWU API...");
-  const cards = await fetchCards("Leader");
+  const cards = await fetchCards("leaders");
   console.log(`Found ${cards.length} leader cards`);
 
   const cards_map = {};
   const thumbs = {};
   const sets = {};
   const aspects = {};
+  const rotatedNames = [];
+  const skippedUnreleased = [];
   for (const card of cards) {
+    if (isUnreleased(card)) { skippedUnreleased.push(buildLeaderKey(card)); continue; }
     const key = buildLeaderKey(card);
     if (!key) continue;
-    const url = extractImageUrl(card);
-    const thumb = extractThumbnailUrl(card);
+    const rotated = isRotatedLeader(card);
+    if (rotated) rotatedNames.push(key);
+    const url = rotated ? null : extractImageUrl(card);
+    const thumb = rotated ? null : extractThumbnailUrl(card);
     const setCode = extractSetCode(card);
     const cardAspects = extractAspects(card);
     if (url) cards_map[key] = url;
@@ -106,30 +110,38 @@ async function main() {
     if (cardAspects.length > 0) aspects[key] = cardAspects;
   }
 
-  // Keep leaders the API no longer returns (e.g. rotated sets) so older tournaments keep their images/colors
+  // Existing entries win (older art-crop thumbnails look better and keep rotated-out leaders);
+  // the API only fills gaps and replaces blank placeholder thumbnails
   const existing = readExistingMaps();
   let kept = 0;
   for (const [target, prev] of [[cards_map, existing.LEADER_IMAGES], [thumbs, existing.LEADER_THUMBNAILS], [sets, existing.LEADER_SETS], [aspects, existing.LEADER_ASPECTS]]) {
     for (const [name, value] of Object.entries(prev)) {
-      if (!(name in target)) { target[name] = value; kept++; }
+      if (isBlank(value)) continue;
+      target[name] = value; kept++;
     }
   }
+  if (skippedUnreleased.length) console.log(`Skipped unreleased: ${skippedUnreleased.join("; ")}`);
+  const unresolved = rotatedNames.filter((name) => !cards_map[name]);
+  if (rotatedNames.length) console.log(`Rotated images in the API: ${rotatedNames.join("; ")}`);
+  if (unresolved.length) console.warn(`No landscape image for: ${unresolved.join("; ")} (they render without art)`);
   console.log("Fetching base cards from SWU API...");
-  const baseCards = await fetchCards("Base");
+  const baseCards = await fetchCards("bases");
   const baseThumbs = {};
   for (const card of baseCards) {
-    const title = card.attributes?.title;
+    if (isUnreleased(card)) continue;
+    const title = card.card?.title;
     const thumb = extractThumbnailUrl(card);
     if (title && thumb && !baseThumbs[title]) baseThumbs[title] = thumb;
   }
   for (const [name, value] of Object.entries(existing.BASE_THUMBNAILS)) {
-    if (!(name in baseThumbs)) { baseThumbs[name] = value; kept++; }
+    if (isBlank(value) && baseThumbs[name]) continue;
+    baseThumbs[name] = value; kept++;
   }
   console.log(`Found ${Object.keys(baseThumbs).length} bases`);
 
-  if (kept > 0) console.log(`Kept ${kept} existing entries missing from the API`);
+  if (kept > 0) console.log(`Kept ${kept} existing entries`);
 
-  const allKeys = [...new Set([...Object.keys(cards_map), ...Object.keys(thumbs)])].sort();
+  const allKeys = [...new Set([...Object.keys(cards_map), ...Object.keys(thumbs), ...Object.keys(sets), ...Object.keys(aspects)])].sort();
 
   const lines = [
     `// Auto-generated by scripts/generate-card-images.mjs`,
